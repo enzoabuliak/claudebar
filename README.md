@@ -1,49 +1,74 @@
 # ClaudeBar ✳
 
-**Claude Code on your MacBook's Touch Bar.**
+**Claude Code on your Touch Bar — inside the setup you already run.**
 
-When a Claude Code session is running in your terminal, the Touch Bar
-switches into *Claude mode*:
-
-```
-┌─────┬────┬───────────────┬────────────────────────────────────────────┐
-│ esc │ ✳  │ ▲ 41k ▼ 2.3k  │   /code-review  /simplify   ⚡ skip perms  │
-└─────┴────┴───────────────┴────────────────────────────────────────────┘
-```
-
-And when Claude asks for permission, the bar becomes the answer:
+ClaudeBar is a headless daemon that bridges Claude Code into
+[BetterTouchTool](https://folivora.ai). It doesn't draw its own Touch Bar, so it
+coexists with your existing preset (AquaTouch, GoldenChaos, your own layout). It
+adds a live status widget and answer buttons that appear alongside whatever
+you've already got:
 
 ```
-┌─────┬────┬──────────────────────────────┬────────────────────────────────┐
-│ esc │ ✳  │ Claude needs your permission │ Allow Once │ Always Allow │ ✕  │
-└─────┴────┴──────────────────────────────┴────────────────────────────────┘
+… your AquaTouch layout …   ✳ Bash: npm test · 3s · 34% $0.12   ✓  ✕  ∞  ⎋
 ```
 
-When the session ends (or you switch away from your terminal), the bar
-goes back to normal.
+When Claude asks permission, the status widget turns amber and the buttons
+answer it — for real, through Claude Code's permission hook, not by faking
+keystrokes:
+
+```
+… your AquaTouch layout …   ⚠ Bash: rm -rf build            ✓ Allow  ✕ Deny  ∞ Always
+```
+
+## Why a bridge, not an app
+
+The Touch Bar can only be owned by one process at a time. If ClaudeBar drew its
+own bar it would fight BetterTouchTool for it. Instead, Claude Code hooks feed a
+small daemon, the daemon writes state and pushes it into BTT over AppleScript,
+and BTT renders it as native widgets. Button taps run a helper that calls back
+into the daemon. Nothing competes for the bar.
+
+```
+claude ──hooks──▶ claudebar-relay.sh ──unix socket──▶ ClaudeBar daemon
+                                                            │  writes widget.json
+                                       AppleScript ◀────────┤  refresh_widget
+                                          │                 │
+                                   BetterTouchTool          │
+                                   renders widgets          │
+                                          │                 │
+                                    button tap ──▶ claudebar helper ──socket──┘
+```
 
 ## Features
 
-- **Permission prompts on the bar** — Allow Once / Always Allow / Reject,
-  one tap each. Reject maps to Escape, just like in the terminal.
-- **Skill shortcuts** — your most-used slash commands as buttons.
-  Configure them in `~/.claudebar/config.json`.
-- **Live usage** — a running token counter for the active session,
-  straight from the session transcript.
-- **`⚡ skip perms`** — types `claude --dangerously-skip-permissions` for
-  you (without pressing Return — that part is on you, deliberately).
-- **esc never leaves** — it's the only Esc this keyboard has, so it's
-  always the leftmost button.
-- **Works with the Claude desktop app too** — `com.anthropic.claudefordesktop`
-  is in the default app list alongside the usual terminals.
-- **A tiny Claude** — the ✳ starburst breathes on the bar while Claude
-  works. That's the easter egg. Hi.
+- **Real permission answers.** Allow / Deny / Always, one tap. This uses Claude
+  Code's `PermissionRequest` hook, whose reply *is* the decision — so "Always"
+  writes a real `permissionRules` entry, and there's no guessing which menu
+  option is `1` vs `2`. Language-independent (keys off `notification_type`, not
+  English text).
+- **Know what Claude is doing.** The status widget shows the running tool and
+  its target (`Bash: npm test`, `Edit Usage.swift`) with elapsed time, from the
+  `PreToolUse`/`PostToolUse` hooks.
+- **Meters that mean something.** A context-window percentage (the *current*
+  window, from the latest turn — not a cumulative sum) plus an estimated dollar
+  cost from a per-model price table.
+- **Multiple sessions.** Each Claude session keeps its own state. The bar shows
+  the one waiting on you, else the most recently active; `⎋`/switch cycles when
+  there's more than one. Answers route by `tool_use_id`, so a wrong guess about
+  which terminal you're looking at never misroutes a decision.
+- **More controls.** `⎋` interrupts (Esc), `⚡ skip` types
+  `claude --dangerously-skip-permissions` (without Return — deliberately), and
+  skill buttons type your slash commands. It can read a repo's `.claude/commands`
+  so shortcuts follow the project.
+- **Never breaks a session.** If the daemon is down, the relay drains stdin and
+  exits 0, and Claude falls back to its own prompt.
 
 ## Requirements
 
-- A MacBook Pro with a Touch Bar (2016–2020 models), macOS 12+
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
-- Xcode Command Line Tools (`xcode-select --install`) to build
+- A Mac with a Touch Bar, macOS 12+
+- [BetterTouchTool](https://folivora.ai) (any preset — AquaTouch, etc.)
+- [Claude Code](https://code.claude.com) — terminal or the desktop app
+- Xcode / Swift toolchain to build (`swift build`)
 
 ## Install
 
@@ -53,81 +78,72 @@ cd claudebar
 make install
 ```
 
-The installer:
+The installer builds the daemon, installs the relay + button helper to
+`~/.claudebar`, merges Claude Code hooks into `~/.claude/settings.json` (your
+existing hooks are untouched), writes a starter config, and creates ClaudeBar's
+items inside your **running** BetterTouchTool.
 
-1. builds `ClaudeBar.app` and copies it to `~/Applications`
-2. registers small [Claude Code hooks](https://docs.anthropic.com/en/docs/claude-code/hooks)
-   in `~/.claude/settings.json` (merged carefully — your existing hooks
-   are untouched)
-3. writes a starter config to `~/.claudebar/config.json`
+On first use macOS asks for two things: **Accessibility** (so the Stop/skip/skill
+buttons can send keys to your terminal) and **Automation** (so the daemon can
+tell BetterTouchTool to refresh). Approve both in System Settings → Privacy &
+Security.
 
-On first launch, macOS asks for **Accessibility** access. ClaudeBar needs
-it to press keys in your terminal when you tap a button — that's all it's
-used for. Approve it in System Settings → Privacy & Security →
-Accessibility.
+## Terminal vs. the desktop app
 
-## How it works
-
-```
-claude (terminal) ──hooks──▶ claudebar-relay.sh ──unix socket──▶ ClaudeBar.app
-                                                                     │
-                                              NSTouchBar ◀───────────┤
-                                              keystrokes ───────────▶ terminal
-```
-
-- Claude Code's official **hooks** fire on session start/end, permission
-  notifications, and turn completion. A 10-line shell script relays the
-  hook JSON to ClaudeBar over a unix socket. If ClaudeBar isn't running,
-  the relay is a no-op — your sessions are never affected.
-- The bar only takes over while a **terminal app is frontmost** *and* a
-  session is alive. The list of terminal apps is configurable.
-- Buttons work by sending **keystrokes** to the frontmost app
-  (`1` = allow once, `2` = always allow, Escape = reject), because Claude
-  Code's prompts are keyboard-driven.
-
-### The fine print on APIs
-
-The Touch Bar UI is built entirely with official AppKit `NSTouchBar` API.
-There is one exception, clearly contained in
-[`SystemModalTouchBar.swift`](Sources/ClaudeBar/SystemModalTouchBar.swift):
-Apple never shipped a public way for a background app to present on the
-Touch Bar, so we use the same two stable-since-10.14 AppKit class methods
-every Touch Bar customizer (Pock, MTMR, …) uses. They're looked up at
-runtime and ClaudeBar simply does nothing if they ever disappear.
+The status, activity, meters, and permission answering are driven by hooks and a
+decision channel, not keystrokes — so they work wherever Claude Code fires
+hooks, including the Claude desktop app (its bundle id is in the default list).
+The three keystroke extras (Stop/Esc, `⚡ skip`, skill typing) target the
+frontmost app and are terminal-oriented.
 
 ## Configuration
 
-`~/.claudebar/config.json` — every key is optional:
+`~/.claudebar/config.json` — every key is optional. The daemon hot-reloads it:
 
 ```json
 {
-  "skills": ["/code-review", "/simplify", "/init"],
+  "skills": [
+    { "label": "/review", "command": "/code-review" },
+    "/simplify"
+  ],
   "showUsage": true,
   "offerSkipPermissions": true,
-  "terminalBundleIDs": ["com.apple.Terminal", "com.googlecode.iterm2"]
+  "readProjectCommands": true,
+  "permissionTimeout": 90,
+  "pricing": {
+    "opus": { "input_per_m": 15, "output_per_m": 75, "cache_read_per_m": 1.5, "cache_write_per_m": 18.75, "context_limit": 200000 }
+  }
 }
 ```
 
-Restart ClaudeBar after editing (menu bar ✳ → Quit, then reopen).
+`skills` entries are either a bare string or `{ "label", "command" }`. After
+editing skills, run `make btt` to rebuild the buttons.
 
-## Known quirks
+## Rearranging on the bar
 
-- macOS draws a small ✕ at the left edge of any system-modal Touch Bar.
-  Tapping it hides ClaudeBar until the next event brings it back.
-- The Allow/Always Allow buttons press `1`/`2` in your terminal. If a
-  particular prompt orders its options differently, glance at the screen
-  before tapping — or just use the keyboard for that one.
-- Usage counts tokens from the session transcript, including cache reads,
-  so it climbs faster than "billed tokens" would.
+ClaudeBar's items are ordinary BetterTouchTool triggers. Move them, recolor
+them, drop the ones you don't want, or drag them into a BTT group — it's your
+bar. To scope them to terminals only, drag them into an app-specific or
+conditional group in BTT. `make btt` recreates the default set; deleting an item
+in BTT just removes it.
+
+## How the pieces fit
+
+- **`Sources/ClaudeBarCore`** — pure logic (hook decoding, session store, usage
+  parsing, pricing, rendering, decision encoding), unit-tested with `swift test`.
+- **`Sources/ClaudeBar`** — the daemon: unix socket, BetterTouchTool bridge,
+  frontmost-app tracking, menu bar item.
+- **`hooks/claudebar-relay.sh`** — forwards hook JSON to the daemon and passes a
+  permission decision back on stdout.
+- **`bin/claudebar`** — the button helper.
+- **`packaging/btt_setup.py`** — creates/removes the BTT items.
 
 ## Uninstall
 
 ```sh
-rm -rf ~/Applications/ClaudeBar.app ~/.claudebar
+make uninstall          # removes BTT items, hooks, and the app
+./uninstall.sh --purge  # also delete ~/.claudebar
 ```
-
-Then remove the `claudebar-relay.sh` entries from the `hooks` section of
-`~/.claude/settings.json`.
 
 ## License
 

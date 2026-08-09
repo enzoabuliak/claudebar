@@ -1,4 +1,4 @@
 .build/
 build/
+*.xcodeproj
 .DS_Store
-**/CLAUDE.md

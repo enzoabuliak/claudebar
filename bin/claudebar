@@ -1,0 +1,30 @@
+#!/bin/bash
+# ClaudeBar button helper. BetterTouchTool buttons run this to send a control
+# message to the ClaudeBar daemon over its unix socket. Fire-and-forget: the
+# daemon acts (answers a permission, sends a keystroke, switches session) and
+# closes the connection.
+#
+# Usage:
+#   claudebar allow | deny | always     answer the active session's prompt
+#   claudebar interrupt                  send Esc to the terminal
+#   claudebar skip                       type `claude --dangerously-skip-permissions`
+#   claudebar switch                     cycle which session the bar shows
+#   claudebar skill "/code-review"       type a slash command and press return
+SOCKET="$HOME/.claudebar/claudebar.sock"
+
+action="$1"; shift
+text="$*"
+
+[ -S "$SOCKET" ] || exit 0
+
+# JSON-escape the free-text argument (skill command) safely.
+if [ -n "$text" ]; then
+  escaped=$(printf '%s' "$text" | python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))')
+else
+  escaped='""'
+fi
+
+payload=$(printf '{"hook_event_name":"__claudebar_control","action":"%s","message":%s}' "$action" "$escaped")
+printf '%s' "$payload" | /usr/bin/nc -U "$SOCKET" >/dev/null 2>&1
+
+exit 0

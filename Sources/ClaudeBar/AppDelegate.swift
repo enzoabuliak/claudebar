@@ -1,116 +1,188 @@
 import AppKit
+import ClaudeBarCore
 
-/// Wires everything together:
-///  - hook events arrive over the unix socket and update session state
-///  - the Touch Bar takes over only while a terminal is frontmost AND
-///    at least one Claude Code session is alive ("Claude mode")
-///  - a small menu bar item for status and quitting
+/// The daemon. It never draws the Touch Bar — BetterTouchTool does. This wires:
+///  - hook events (over the unix socket) into a SessionStore
+///  - the store's active session into widget.json, pushed to BTT for rendering
+///  - button taps (control messages) into permission answers and keystrokes
+///  - a menu bar item for status and quitting
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let config = Config.load()
-    private let usageTracker = UsageTracker()
-    private lazy var touchBarController = TouchBarController(config: config, usageTracker: usageTracker)
+    private var config = Config.load()
+    private let store = SessionStore()
+    private let btt = BTTBridge()
 
     private var socketServer: HookSocketServer?
     private var statusItem: NSStatusItem?
+    private var pollTimer: Timer?
+    private var configMTime: Date?
 
-    /// Live Claude Code sessions, keyed by session id.
-    private var activeSessions: Set<String> = []
-    /// The permission prompt we're currently showing buttons for, if any.
-    private var pendingPermissionMessage: String?
-    private var terminalIsFrontmost = false
+    /// Blocked PermissionRequest hooks, keyed by session id, each held open
+    /// until the user answers or we time out.
+    private struct PendingHook {
+        let connection: HookConnection
+        let request: PendingPermission
+        let timeout: DispatchWorkItem
+    }
+    private var pendingHooks: [String: PendingHook] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpMenuBarItem()
         KeySender.ensureTrusted()
 
-        try? FileManager.default.createDirectory(at: Config.directory,
-                                                 withIntermediateDirectories: true)
-        let server = HookSocketServer(path: Config.socketPath) { [weak self] data in
-            DispatchQueue.main.async { self?.handleHookPayload(data) }
+        try? FileManager.default.createDirectory(at: Config.directory, withIntermediateDirectories: true)
+        recordConfigMTime()
+        writeWidget()   // show something immediately
+
+        let server = HookSocketServer(path: Config.socketPath) { [weak self] event, conn in
+            DispatchQueue.main.async { self?.handle(event, conn) }
         }
-        do {
-            try server.start()
-            socketServer = server
-        } catch {
-            NSLog("ClaudeBar: could not open hook socket — \(error.localizedDescription)")
+        do { try server.start(); socketServer = server }
+        catch { NSLog("ClaudeBar: could not open hook socket — \(error.localizedDescription)") }
+
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(frontmostAppChanged(_:)),
+                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        if let front = NSWorkspace.shared.frontmostApplication {
+            store.terminalFrontmost = isTerminal(front)
         }
 
-        // Track which app is frontmost so we only own the Touch Bar
-        // while you're actually looking at your terminal.
-        let center = NSWorkspace.shared.notificationCenter
-        center.addObserver(self,
-                           selector: #selector(frontmostAppChanged(_:)),
-                           name: NSWorkspace.didActivateApplicationNotification,
-                           object: nil)
-        if let frontmost = NSWorkspace.shared.frontmostApplication {
-            terminalIsFrontmost = isTerminal(frontmost)
+        pollTimer = Timer.scheduledTimer(withTimeInterval: config.pollInterval, repeats: true) { [weak self] _ in
+            self?.tick()
         }
     }
 
-    // MARK: - Hook events
+    // MARK: - Events
 
-    private func handleHookPayload(_ data: Data) {
-        guard let event = try? JSONDecoder().decode(HookEvent.self, from: data) else {
+    private func handle(_ event: HookEvent, _ conn: HookConnection) {
+        if event.isControl {
+            handleControl(event, conn)
             return
         }
 
-        switch event.hookEventName {
-        case "SessionStart":
-            if let id = event.sessionId { activeSessions.insert(id) }
-            if let transcript = event.transcriptPath {
-                usageTracker.watch(transcriptPath: transcript)
-            }
+        let isBlockingPermission = event.hookEventName == "PermissionRequest"
+        store.apply(event)
 
-        case "SessionEnd":
-            if let id = event.sessionId { activeSessions.remove(id) }
-            if activeSessions.isEmpty { usageTracker.stop() }
-            pendingPermissionMessage = nil
+        if isBlockingPermission, let sid = event.sessionId, let session = store.sessions[sid],
+           let pending = session.pending {
+            holdPermission(sessionId: sid, request: pending, conn: conn)
+        } else {
+            conn.close()   // fire-and-forget
+        }
 
-        case "Notification":
-            if event.isPermissionRequest {
-                pendingPermissionMessage = event.message
-            }
+        // A resolved turn (Notification-fallback path) may have cleared a prompt.
+        if ["Stop", "UserPromptSubmit", "SessionEnd"].contains(event.hookEventName),
+           let sid = event.sessionId {
+            resolvePending(sessionId: sid, decision: nil)
+        }
 
-        case "Stop", "UserPromptSubmit":
-            // Claude finished a turn / the user answered — any prompt we
-            // were showing buttons for is gone.
-            pendingPermissionMessage = nil
+        render()
+    }
 
+    private func handleControl(_ event: HookEvent, _ conn: HookConnection) {
+        defer { conn.close(); render() }
+        guard let action = event.controlAction else { return }
+        switch action {
+        case "allow", "deny", "always":
+            guard let session = store.active else { return }
+            let decision = PermissionDecision.from(action: action, pending: session.pending)
+            resolvePending(sessionId: session.id, decision: decision)
+            store.clearPending(sessionId: session.id)
+        case "interrupt":
+            KeySender.tap(KeySender.escape)
+        case "skip":
+            KeySender.type("claude --dangerously-skip-permissions")   // not submitted, on purpose
+        case "skill":
+            if let text = event.message, !text.isEmpty { KeySender.type(text, pressReturn: true) }
+        case "switch":
+            store.cycle()
         default:
             break
         }
-
-        refreshTouchBar()
     }
 
-    // MARK: - Frontmost app tracking
+    // MARK: - Permission holding
+
+    private func holdPermission(sessionId: String, request: PendingPermission, conn: HookConnection) {
+        // Replace any stale hold for this session.
+        pendingHooks[sessionId]?.timeout.cancel()
+        pendingHooks[sessionId]?.connection.close()
+
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.resolvePending(sessionId: sessionId, decision: nil)  // fall back to Claude's own prompt
+            self?.store.clearPending(sessionId: sessionId)
+            self?.render()
+        }
+        pendingHooks[sessionId] = PendingHook(connection: conn, request: request, timeout: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + config.permissionTimeout, execute: timeout)
+    }
+
+    /// Answer (or release) a held hook. `nil` decision → empty reply, so Claude
+    /// falls back to its own prompt.
+    private func resolvePending(sessionId: String, decision: PermissionDecision?) {
+        guard let held = pendingHooks.removeValue(forKey: sessionId) else { return }
+        held.timeout.cancel()
+        if let decision {
+            held.connection.reply(decision.hookOutputJSON())
+        } else {
+            held.connection.close()
+        }
+    }
+
+    // MARK: - Rendering
+
+    private func tick() {
+        reloadConfigIfChanged()
+        var changed = false
+        for session in store.sessions.values where session.parser.poll() { changed = true }
+        // Always re-render: elapsed time on an active tool advances every tick.
+        render(force: changed || store.active?.activity != nil)
+    }
+
+    private func render(force: Bool = true) {
+        writeWidget()
+        btt.refreshWidget(uuid: config.statusWidgetUUID)
+        let inClaudeMode = store.terminalFrontmost && !store.isEmpty
+        btt.setVariable("claudebar_active", inClaudeMode ? "1" : "0")
+        writeSkills()
+    }
+
+    private func writeWidget() {
+        let payload = Renderer.render(store: store, config: config)
+        try? payload.jsonString().data(using: .utf8)?.write(to: Config.widgetFile, options: .atomic)
+    }
+
+    /// Publish the active repo's slash commands for an optional advanced widget.
+    private func writeSkills() {
+        guard config.readProjectCommands else { return }
+        let cmds = ProjectCommands.commands(cwd: store.active?.cwd)
+        let url = Config.directory.appendingPathComponent("skills.json")
+        try? JSONSerialization.data(withJSONObject: cmds).write(to: url, options: .atomic)
+    }
+
+    // MARK: - Frontmost tracking
 
     @objc private func frontmostAppChanged(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
-            return
-        }
-        terminalIsFrontmost = isTerminal(app)
-        refreshTouchBar()
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        store.terminalFrontmost = isTerminal(app)
+        render()
     }
 
     private func isTerminal(_ app: NSRunningApplication) -> Bool {
-        guard let bundleID = app.bundleIdentifier else { return false }
-        return config.terminalBundleIDs.contains(bundleID)
+        guard let id = app.bundleIdentifier else { return false }
+        return config.terminalBundleIDs.contains(id)
     }
 
-    // MARK: - Touch Bar state
+    // MARK: - Config hot-reload
 
-    private func refreshTouchBar() {
-        let claudeMode = !activeSessions.isEmpty && terminalIsFrontmost
-        guard claudeMode else {
-            touchBarController.dismiss()
-            return
-        }
-        if let message = pendingPermissionMessage {
-            touchBarController.show(.permission(message: message))
-        } else {
-            touchBarController.show(.idle)
-        }
+    private func recordConfigMTime() {
+        configMTime = (try? FileManager.default.attributesOfItem(atPath: Config.configFile.path)[.modificationDate]) as? Date
+    }
+
+    private func reloadConfigIfChanged() {
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: Config.configFile.path)[.modificationDate]) as? Date
+        guard mtime != configMTime else { return }
+        configMTime = mtime
+        config = Config.load()
     }
 
     // MARK: - Menu bar
@@ -118,23 +190,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setUpMenuBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.title = "✳"
-
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "ClaudeBar is watching for Claude Code sessions",
+        menu.addItem(NSMenuItem(title: "ClaudeBar — bridging Claude Code into BetterTouchTool",
                                 action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
-        let configItem = NSMenuItem(title: "Open Config Folder",
-                                    action: #selector(openConfigFolder), keyEquivalent: "")
-        configItem.target = self
-        menu.addItem(configItem)
+        let openConfig = NSMenuItem(title: "Open Config Folder", action: #selector(openConfigFolder), keyEquivalent: "")
+        openConfig.target = self
+        menu.addItem(openConfig)
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit ClaudeBar",
-                                action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit ClaudeBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
         statusItem = item
     }
 
-    @objc private func openConfigFolder() {
-        NSWorkspace.shared.open(Config.directory)
-    }
+    @objc private func openConfigFolder() { NSWorkspace.shared.open(Config.directory) }
 }

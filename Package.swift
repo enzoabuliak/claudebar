@@ -7,9 +7,21 @@ let package = Package(
         .macOS(.v12)
     ],
     targets: [
+        // Pure logic — no AppKit — so it can be unit-tested on any toolchain.
+        .target(
+            name: "ClaudeBarCore",
+            path: "Sources/ClaudeBarCore"
+        ),
+        // The headless daemon: sockets, AppKit, BetterTouchTool bridge.
         .executableTarget(
             name: "ClaudeBar",
+            dependencies: ["ClaudeBarCore"],
             path: "Sources/ClaudeBar"
-        )
+        ),
+        .testTarget(
+            name: "ClaudeBarCoreTests",
+            dependencies: ["ClaudeBarCore"],
+            path: "Tests/ClaudeBarCoreTests"
+        ),
     ]
 )

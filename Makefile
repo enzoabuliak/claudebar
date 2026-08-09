@@ -1,31 +1,37 @@
 APP = ClaudeBar
 BUNDLE = build/$(APP).app
-BINARY = build/$(APP)
-SOURCES = $(wildcard Sources/ClaudeBar/*.swift)
+BIN = .build/release/$(APP)
 
-.PHONY: all build bundle install clean
+.PHONY: all build bundle install uninstall btt test clean
 
 all: bundle
 
-# Plain swiftc keeps the build working even on minimal Command Line Tools
-# installs (some are missing SwiftPM's manifest module). `swift build`
-# works too if your toolchain is happy — see Package.swift.
-build: $(SOURCES)
-	mkdir -p build
-	swiftc -O $(SOURCES) -o $(BINARY)
+# SwiftPM: a testable ClaudeBarCore library + the ClaudeBar daemon executable.
+build:
+	swift build -c release
 
-# Wrap the binary in a minimal .app bundle. macOS ties the Accessibility
-# permission to the bundle, so this beats a bare binary.
+test:
+	swift test
+
+# Wrap the daemon binary in a minimal .app bundle. macOS ties the Accessibility
+# and Automation permissions to the bundle, so this beats a bare binary.
 bundle: build
 	rm -rf $(BUNDLE)
 	mkdir -p $(BUNDLE)/Contents/MacOS
 	cp packaging/Info.plist $(BUNDLE)/Contents/
-	cp $(BINARY) $(BUNDLE)/Contents/MacOS/
+	cp $(BIN) $(BUNDLE)/Contents/MacOS/$(APP)
 	codesign --force --sign - $(BUNDLE) 2>/dev/null || true
 	@echo "Built $(BUNDLE)"
 
 install: bundle
 	./install.sh
+
+uninstall:
+	./uninstall.sh
+
+# (Re)create just the BetterTouchTool items, e.g. after editing config skills.
+btt:
+	python3 packaging/btt_setup.py install
 
 clean:
 	rm -rf .build build
