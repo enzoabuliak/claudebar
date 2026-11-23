@@ -1,0 +1,11 @@
+#!/bin/bash
+# Launch program for ClaudeBar's BetterTouchTool status widget.
+#
+# BTT runs a script widget's launch path whenever the widget is loaded or edited.
+# With no script text it passes only "-c" and nothing after it, so a launcher of
+# "/bin/bash -c" dies with "-c: option requires an argument" and BTT draws that
+# error on the Touch Bar. This ignores its arguments and prints the daemon's
+# current status text instead, so a reload always shows the right thing. The
+# daemon pushes every later change itself (update_touch_bar_widget).
+/usr/bin/plutil -extract text raw -o - "$HOME/.claudebar/widget.json" 2>/dev/null || echo "✳"
+exit 0

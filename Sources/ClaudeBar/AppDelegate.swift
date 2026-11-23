@@ -15,6 +15,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var pollTimer: Timer?
     private var configMTime: Date?
+    /// Last value pushed for the `claudebar_active` BTT variable, so we only set
+    /// it when it actually changes (the conditional group re-evaluates on every
+    /// change — spamming it would flicker the bar).
+    private var lastActiveVar: String?
+    /// Skips pushes that wouldn't change what the widget shows, so the bar
+    /// doesn't redraw every poll tick.
+    private var pushGate = WidgetPushGate()
+    /// Plan usage limits (5-hour / weekly), written by the status-line command.
+    private let limitsReader = UsageLimitsReader(url: Config.usageFile)
 
     /// Blocked PermissionRequest hooks, keyed by session id, each held open
     /// until the user answers or we time out.
@@ -31,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         try? FileManager.default.createDirectory(at: Config.directory, withIntermediateDirectories: true)
         recordConfigMTime()
-        writeWidget()   // show something immediately
+        render()   // push initial content to the widget immediately
 
         let server = HookSocketServer(path: Config.socketPath) { [weak self] event, conn in
             DispatchQueue.main.async { self?.handle(event, conn) }
@@ -132,23 +141,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func tick() {
         reloadConfigIfChanged()
-        var changed = false
-        for session in store.sessions.values where session.parser.poll() { changed = true }
-        // Always re-render: elapsed time on an active tool advances every tick.
-        render(force: changed || store.active?.activity != nil)
+        for session in store.sessions.values { session.parser.poll() }
+        // Polling the transcript can change the meter, so re-render; the push
+        // gate in render() drops the update unless the widget text really changed.
+        render()
     }
 
-    private func render(force: Bool = true) {
-        writeWidget()
-        btt.refreshWidget(uuid: config.statusWidgetUUID)
-        let inClaudeMode = store.terminalFrontmost && !store.isEmpty
-        btt.setVariable("claudebar_active", inClaudeMode ? "1" : "0")
-        writeSkills()
-    }
-
-    private func writeWidget() {
-        let payload = Renderer.render(store: store, config: config)
-        try? payload.jsonString().data(using: .utf8)?.write(to: Config.widgetFile, options: .atomic)
+    private func render() {
+        let payload = Renderer.render(store: store, config: config, limits: limitsReader.current())
+        if pushGate.shouldPush(payload) {
+            // widget.json is a fallback for a cat-based widget; the push below
+            // (see BTTBridge.pushWidget) is what actually drives the bar.
+            try? payload.jsonString().data(using: .utf8)?.write(to: Config.widgetFile, options: .atomic)
+            btt.pushWidget(uuid: config.statusWidgetUUID,
+                           text: payload.text,
+                           background: payload.background_color)
+            writeSkills()
+        }
+        let active = (store.terminalFrontmost && !store.isEmpty) ? "1" : "0"
+        if active != lastActiveVar {
+            lastActiveVar = active
+            btt.setVariable("claudebar_active", active)   // drives the conditional group
+        }
     }
 
     /// Publish the active repo's slash commands for an optional advanced widget.

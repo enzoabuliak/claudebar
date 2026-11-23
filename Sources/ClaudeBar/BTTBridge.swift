@@ -11,27 +11,35 @@ import AppKit
 /// per event.
 public final class BTTBridge {
     private let queue = DispatchQueue(label: "claudebar.btt")
-    private var pendingRefreshUUIDs: Set<String> = []
-    private var refreshScheduled = false
+    private var pendingPush: (uuid: String, text: String, bg: String)?
+    private var pushScheduled = false
     private let debounce: TimeInterval = 0.12
 
     public init() {}
 
-    /// Ask BTT to re-run the script for a widget (picks up the new widget.json).
-    public func refreshWidget(uuid: String) {
+    /// Push the status widget's content straight to BTT by UUID. This is how
+    /// robust presets drive a shell-script widget: the widget itself is an empty
+    /// container (no self-running script that could error or fight us), and we
+    /// set its text/background here. Coalesced — only the latest state matters.
+    public func pushWidget(uuid: String, text: String, background: String) {
         queue.async { [self] in
-            pendingRefreshUUIDs.insert(uuid)
-            guard !refreshScheduled else { return }
-            refreshScheduled = true
+            pendingPush = (uuid, text, background)
+            guard !pushScheduled else { return }
+            pushScheduled = true
             queue.asyncAfter(deadline: .now() + debounce) { [self] in
-                let uuids = pendingRefreshUUIDs
-                pendingRefreshUUIDs.removeAll()
-                refreshScheduled = false
-                for uuid in uuids {
-                    run("tell application \"BetterTouchTool\" to refresh_widget \"\(uuid)\"")
-                }
+                let push = pendingPush
+                pendingPush = nil
+                pushScheduled = false
+                guard let push else { return }
+                let t = Self.escape(push.text)
+                run("tell application \"BetterTouchTool\" to update_touch_bar_widget \"\(push.uuid)\" text \"\(t)\" background_color \"\(push.bg)\"")
             }
         }
+    }
+
+    private static func escape(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+         .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     /// Publish a BTT string variable (e.g. claudebar_active) for conditional

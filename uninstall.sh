@@ -10,6 +10,9 @@ SETTINGS="$HOME/.claude/settings.json"
 RELAY="$DIR/claudebar-relay.sh"
 
 echo "Stopping daemon"
+# Remove the LaunchAgent first, or launchd would restart the daemon we kill.
+launchctl bootout "gui/$(id -u)/dev.claudebar.daemon" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/dev.claudebar.daemon.plist"
 pkill -x ClaudeBar 2>/dev/null || true
 
 echo "Removing ClaudeBar's BetterTouchTool items"
@@ -37,6 +40,11 @@ for event, entries in list(hooks.items()):
         del hooks[event]
 with open(settings_path, "w") as f:
     json.dump(settings, f, indent=2); f.write("\n")
+sl = settings.get("statusLine") or {}
+if sl.get("command") == relay.replace("claudebar-relay.sh", "bin/claudebar-statusline"):
+    del settings["statusLine"]   # ours only; a status line you set yourself stays
+    with open(settings_path, "w") as f:
+        json.dump(settings, f, indent=2); f.write("\n")
 print("  hooks removed")
 PYEOF
 fi

@@ -5,11 +5,11 @@
 ClaudeBar is a headless daemon that bridges Claude Code into
 [BetterTouchTool](https://folivora.ai). It doesn't draw its own Touch Bar, so it
 coexists with your existing preset (AquaTouch, GoldenChaos, your own layout). It
-adds a live status widget and answer buttons that appear alongside whatever
+adds a usage-limits widget and answer buttons that appear alongside whatever
 you've already got:
 
 ```
-… your AquaTouch layout …   ✳ Bash: npm test · 3s · 34% $0.12   ✓  ✕  ∞  ⎋
+… your AquaTouch layout …   5h 67% · wk 22%   ✓ Allow  ✕ Deny  ∞ Always  ⎋ Stop  Review
 ```
 
 When Claude asks permission, the status widget turns amber and the buttons
@@ -30,8 +30,9 @@ into the daemon. Nothing competes for the bar.
 
 ```
 claude ──hooks──▶ claudebar-relay.sh ──unix socket──▶ ClaudeBar daemon
-                                                            │  writes widget.json
-                                       AppleScript ◀────────┤  refresh_widget
+claude ──status line──▶ claudebar-statusline ──▶ usage.json ──▶  │
+                                                            │  only on change
+                                       AppleScript ◀────────┤  update_touch_bar_widget
                                           │                 │
                                    BetterTouchTool          │
                                    renders widgets          │
@@ -46,12 +47,19 @@ claude ──hooks──▶ claudebar-relay.sh ──unix socket──▶ Claude
   writes a real `permissionRules` entry, and there's no guessing which menu
   option is `1` vs `2`. Language-independent (keys off `notification_type`, not
   English text).
-- **Know what Claude is doing.** The status widget shows the running tool and
-  its target (`Bash: npm test`, `Edit Usage.swift`) with elapsed time, from the
-  `PreToolUse`/`PostToolUse` hooks.
-- **Meters that mean something.** A context-window percentage (the *current*
-  window, from the latest turn — not a cumulative sum) plus an estimated dollar
-  cost from a per-model price table.
+- **Your plan limits, and nothing else.** The status widget shows how full the
+  5-hour and weekly windows are (`5h 67% · wk 22%`, the numbers `/usage` shows).
+  Claude Code hands those to a status-line command, so the installer registers
+  `claudebar-statusline`, which prints nothing and just records them. The widget
+  changes only when the numbers do (never on a clock), has a fixed width so the
+  buttons beside it stay put, and updates after each Claude response. A window
+  past its reset time reads `0%`; before any session has reported it reads `–`.
+  The one exception is a pending permission request, which takes the widget over
+  (amber, `⚠ Bash: rm -rf build`) until you answer, so Allow / Deny are never
+  blind taps. Weekly can read 1 point below the desktop app's card, which rounds
+  up.
+- **Starts at login.** The daemon runs under a LaunchAgent that restarts it if it
+  crashes. A normal *Quit ClaudeBar* from the menu bar stays quit.
 - **Multiple sessions.** Each Claude session keeps its own state. The bar shows
   the one waiting on you, else the most recently active; `⎋`/switch cycles when
   there's more than one. Answers route by `tool_use_id`, so a wrong guess about
@@ -90,10 +98,11 @@ Security.
 
 ## Terminal vs. the desktop app
 
-The status, activity, meters, and permission answering are driven by hooks and a
-decision channel, not keystrokes — so they work wherever Claude Code fires
-hooks, including the Claude desktop app (its bundle id is in the default list).
-The three keystroke extras (Stop/Esc, `⚡ skip`, skill typing) target the
+Permission answering is driven by hooks and a decision channel, not keystrokes —
+so it works wherever Claude Code fires hooks, including the Claude desktop app
+(its bundle id is in the default list). The usage limits come from a status-line
+command, which terminal sessions run, so they refresh while you work in a
+terminal. The three keystroke extras (Stop/Esc, `⚡ skip`, skill typing) target the
 frontmost app and are terminal-oriented.
 
 ## Configuration
@@ -103,20 +112,17 @@ frontmost app and are terminal-oriented.
 ```json
 {
   "skills": [
-    { "label": "/review", "command": "/code-review" },
+    { "label": "Review", "command": "/code-review" },
     "/simplify"
   ],
   "showUsage": true,
   "offerSkipPermissions": true,
   "readProjectCommands": true,
-  "permissionTimeout": 90,
-  "pricing": {
-    "opus": { "input_per_m": 15, "output_per_m": 75, "cache_read_per_m": 1.5, "cache_write_per_m": 18.75, "context_limit": 200000 }
-  }
+  "permissionTimeout": 90
 }
 ```
 
-`skills` entries are either a bare string or `{ "label", "command" }`. After
+`showUsage: false` makes the widget a plain `✳`. `skills` entries are either a bare string or `{ "label", "command" }`. After
 editing skills, run `make btt` to rebuild the buttons.
 
 ## Rearranging on the bar
@@ -136,12 +142,16 @@ in BTT just removes it.
 - **`hooks/claudebar-relay.sh`** — forwards hook JSON to the daemon and passes a
   permission decision back on stdout.
 - **`bin/claudebar`** — the button helper.
-- **`packaging/btt_setup.py`** — creates/removes the BTT items.
+- **`bin/claudebar-statusline`** — Claude Code status-line command; writes the plan
+  limits to `~/.claudebar/usage.json`.
+- **`packaging/btt_setup.py`** — creates/updates/removes the BTT items in place, so
+  items you've dragged into a BTT group stay there.
+- **`packaging/dev.claudebar.daemon.plist`** — the LaunchAgent template.
 
 ## Uninstall
 
 ```sh
-make uninstall          # removes BTT items, hooks, and the app
+make uninstall          # removes BTT items, hooks, the LaunchAgent, and the app
 ./uninstall.sh --purge  # also delete ~/.claudebar
 ```
 

@@ -137,10 +137,16 @@ final class SessionStoreTests: XCTestCase {
 }
 
 final class RendererTests: XCTestCase {
-    func testIdleWhenNoSession() {
+    func testShowsLimitsWithNoSession() {
         let store = SessionStore()
-        let p = Renderer.render(store: store, config: Config())
-        XCTAssertEqual(p.text, "✳")
+        let limits = UsageLimits(fiveHour: .init(usedPercentage: 64), sevenDay: .init(usedPercentage: 23))
+        XCTAssertEqual(Renderer.render(store: store, config: Config(), limits: limits).text, "5h 64% · wk 23%")
+    }
+
+    func testPlaceholderUntilALimitsReportArrives() {
+        let p = Renderer.render(store: SessionStore(), config: Config(), limits: nil)
+        XCTAssertEqual(p.text, "5h – · wk –")
+        XCTAssertEqual(p.font_color, Renderer.dimText)
     }
 
     func testPermissionPromptRendered() {
@@ -154,21 +160,87 @@ final class RendererTests: XCTestCase {
         XCTAssertEqual(p.background_color, Renderer.permissionBG)
     }
 
-    func testWorkingShowsToolAndElapsed() {
+    func testWorkingSessionStillShowsOnlyLimits() {
         let store = SessionStore()
         store.terminalFrontmost = true
-        let start = Date()
         store.apply(HookEvent(hookEventName: "PreToolUse", sessionId: "a", toolName: "Bash",
-                              toolInput: ToolInput(command: "make")), now: start)
-        let p = Renderer.render(store: store, config: Config(), now: start.addingTimeInterval(5))
-        XCTAssertTrue(p.text.contains("Bash"))
-        XCTAssertTrue(p.text.contains("5s"))
+                              toolInput: ToolInput(command: "make")), now: Date())
+        let limits = UsageLimits(fiveHour: .init(usedPercentage: 64), sevenDay: .init(usedPercentage: 23))
+        let first = Renderer.render(store: store, config: Config(), limits: limits)
+        XCTAssertEqual(first.text, "5h 64% · wk 23%")
+        // Nothing time-dependent: rendering again later yields the identical widget.
+        XCTAssertEqual(Renderer.render(store: store, config: Config(), limits: limits,
+                                       now: Date().addingTimeInterval(30)), first)
     }
 
-    func testModeLabel() {
-        XCTAssertEqual(Renderer.modeLabel("plan"), "plan")
-        XCTAssertEqual(Renderer.modeLabel("acceptEdits"), "auto-edit")
-        XCTAssertNil(Renderer.modeLabel("default"))
+    func testStatusTextIsBoundedSoButtonsStayOnTheBar() {
+        let store = SessionStore()
+        store.terminalFrontmost = true
+        let long = String(repeating: "x", count: 200)
+        store.apply(HookEvent(hookEventName: "PermissionRequest", sessionId: "a", toolName: "Bash",
+                              toolInput: ToolInput(command: long), toolUseId: "t"))
+        XCTAssertLessThanOrEqual(Renderer.render(store: store, config: Config()).text.count,
+                                 Renderer.maxStatusChars)
+    }
+
+    func testPushGateSkipsUnchangedPayloadsUntilHeartbeat() {
+        var gate = WidgetPushGate(heartbeat: 60)
+        let a = WidgetPayload(text: "✳", background_color: "1,1,1,255", font_color: "2,2,2,255")
+        let b = WidgetPayload(text: "✳ Bash: ls", background_color: "1,1,1,255", font_color: "2,2,2,255")
+        let t0 = Date()
+        XCTAssertTrue(gate.shouldPush(a, now: t0))                              // first push always goes
+        XCTAssertFalse(gate.shouldPush(a, now: t0.addingTimeInterval(2)))       // same, a poll tick later
+        XCTAssertFalse(gate.shouldPush(a, now: t0.addingTimeInterval(30)))
+        XCTAssertTrue(gate.shouldPush(b, now: t0.addingTimeInterval(31)))       // real change goes
+        XCTAssertFalse(gate.shouldPush(b, now: t0.addingTimeInterval(40)))
+        XCTAssertTrue(gate.shouldPush(b, now: t0.addingTimeInterval(95)))       // heartbeat re-sends
+    }
+
+}
+
+final class UsageLimitsTests: XCTestCase {
+    private func parse(_ s: String) -> UsageLimits? { UsageLimits(json: Data(s.utf8)) }
+
+    func testParsesClaudeCodeRateLimits() throws {
+        let l = try XCTUnwrap(parse(#"{"five_hour":{"used_percentage":64.4,"resets_at":1795000000},"seven_day":{"used_percentage":23,"resets_at":1795500000}}"#))
+        XCTAssertEqual(l.fiveHour?.usedPercentage, 64.4)
+        XCTAssertEqual(l.sevenDay?.resetsAt, Date(timeIntervalSince1970: 1795500000))
+        XCTAssertEqual(l.label(now: Date(timeIntervalSince1970: 1794000000)), "5h 64% · wk 23%")
+    }
+
+    func testMissingWindowReadsDash() throws {
+        let l = try XCTUnwrap(parse(#"{"five_hour":{"used_percentage":10,"resets_at":1795000000}}"#))
+        XCTAssertEqual(l.label(now: Date(timeIntervalSince1970: 1794000000)), "5h 10% · wk –")
+    }
+
+    func testWindowPastItsResetStartedOver() throws {
+        let l = try XCTUnwrap(parse(#"{"five_hour":{"used_percentage":97,"resets_at":1000},"seven_day":{"used_percentage":40,"resets_at":9999999999}}"#))
+        XCTAssertEqual(l.label(now: Date(timeIntervalSince1970: 2000)), "5h 0% · wk 40%")
+    }
+
+    func testAcceptsMillisecondsAndISOResetTimes() throws {
+        let ms = try XCTUnwrap(parse(#"{"five_hour":{"used_percentage":1,"resets_at":1795000000000}}"#))
+        XCTAssertEqual(ms.fiveHour?.resetsAt, Date(timeIntervalSince1970: 1795000000))
+        let iso = try XCTUnwrap(parse(#"{"five_hour":{"used_percentage":1,"resets_at":"2026-11-23T08:10:00Z"}}"#))
+        XCTAssertNotNil(iso.fiveHour?.resetsAt)
+    }
+
+    func testRejectsPayloadsWithNoUsableWindow() {
+        XCTAssertNil(parse("{}"))
+        XCTAssertNil(parse("not json"))
+        XCTAssertNil(parse(#"{"five_hour":{"resets_at":1}}"#))
+    }
+
+    func testReaderReparsesOnlyWhenTheFileChanges() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("usage-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reader = UsageLimitsReader(url: url)
+        XCTAssertNil(reader.current())                                   // no file yet
+        try Data(#"{"five_hour":{"used_percentage":5,"resets_at":9999999999}}"#.utf8).write(to: url)
+        XCTAssertEqual(reader.current()?.fiveHour?.usedPercentage, 5)
+        try Data(#"{"five_hour":{"used_percentage":6,"resets_at":9999999999}}"#.utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: url.path)
+        XCTAssertEqual(reader.current()?.fiveHour?.usedPercentage, 6)    // picked up the change
     }
 }
 

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Claude Code status-line command for ClaudeBar. Claude Code pipes session JSON
+# on stdin after each assistant message; for Pro/Max plans that JSON includes
+# `rate_limits` (the 5-hour and weekly usage, same numbers as /usage). We keep
+# just that object in ~/.claudebar/usage.json for the daemon and print nothing,
+# so your terminal looks exactly as it did before.
+OUT="$HOME/.claudebar/usage.json"
+
+# The code goes in with -c (not a heredoc) so stdin stays Claude Code's payload.
+/usr/bin/python3 -c '
+import json, os, sys
+
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+limits = payload.get("rate_limits")
+if not isinstance(limits, dict) or not limits:
+    sys.exit(0)   # absent for API-key sessions and before the first response
+
+out = sys.argv[1]
+tmp = out + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(limits, f)
+os.replace(tmp, out)   # atomic, so the daemon never reads a half-written file
+' "$OUT" 2>/dev/null
+exit 0

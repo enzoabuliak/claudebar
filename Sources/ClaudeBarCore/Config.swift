@@ -109,6 +109,8 @@ public struct Config: Decodable {
 
     public static var socketPath: String { directory.appendingPathComponent("claudebar.sock").path }
     public static var widgetFile: URL { directory.appendingPathComponent("widget.json") }
+    /// Plan usage limits, written by the Claude Code status-line command.
+    public static var usageFile: URL { directory.appendingPathComponent("usage.json") }
     public static var configFile: URL { directory.appendingPathComponent("config.json") }
 
     public static func load() -> Config {
